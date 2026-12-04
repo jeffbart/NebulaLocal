@@ -20,8 +20,9 @@ from pyrogram.handlers import MessageHandler
 from pyrogram.errors import FloodWait, RPCError
 
 # Imports locais
+from database import database_path
 from ftp import Server, MongoDBUserManager, MongoDBPathIO
-from ftp.common import DISK_SPACE_AVAILABLE, UPLOAD_QUEUE
+from ftp.common import DISK_SPACE_AVAILABLE, UPLOAD_QUEUE, ACTIVE_RECEIVES
 
 if exists(".env"):
     from dotenv import load_dotenv
@@ -32,10 +33,16 @@ LOG_LEVEL = environ.get("LOG_LEVEL", "INFO")
 CHUNK_SIZE_MB = int(environ.get("CHUNK_SIZE_MB", 64))
 CHUNK_SIZE = CHUNK_SIZE_MB * 1024 * 1024
 MAX_RETRIES = int(environ.get("MAX_RETRIES", 5))
+UPLOAD_TIMEOUT = int(environ.get("UPLOAD_TIMEOUT_SECONDS", 600))
 MAX_STAGING_AGE = int(environ.get("MAX_STAGING_AGE", 3600))
 MAX_WORKERS = int(environ.get("MAX_WORKERS", 4))
 MIN_FREE_DISK_GB = float(environ.get("MIN_FREE_DISK_GB", 20))
 MIN_FREE_DISK_BYTES = int(MIN_FREE_DISK_GB * 1024 ** 3)
+
+# Pasta espelhada pelo rclone (VFS cache) de onde os arquivos costumam ser
+# arrastados até o Nebula. Uma vez enviado ao Telegram, a cópia em cache não
+# tem mais utilidade e pode ser apagada para liberar espaço em disco.
+RCLONE_CACHE_ROOT = environ.get("RCLONE_CACHE_ROOT", "").strip()
 
 # Portas Passivas
 PASSIVE_PORTS = None
@@ -53,6 +60,7 @@ ACTIVE_UPLOADS = set()
 
 def protected_upload_paths(queue=UPLOAD_QUEUE):
     paths = set(ACTIVE_UPLOADS)
+    paths.update(ACTIVE_RECEIVES)
     paths.update(
         task.get("path") for task in list(queue._queue) if task.get("path")
     )
@@ -60,7 +68,9 @@ def protected_upload_paths(queue=UPLOAD_QUEUE):
 
 # --- LOGGING ---
 log_formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
-log_handler = RotatingFileHandler('nebula.log', maxBytes=5*1024*1024, backupCount=2)
+log_handler = RotatingFileHandler(
+    'nebula.log', maxBytes=5*1024*1024, backupCount=2, encoding="utf-8"
+)
 log_handler.setFormatter(log_formatter)
 console_handler = logging.StreamHandler()
 console_handler.setFormatter(log_formatter)
@@ -68,6 +78,12 @@ logger = logging.getLogger("NebulaFTP")
 logger.setLevel(getattr(logging, LOG_LEVEL.upper(), logging.INFO))
 logger.addHandler(log_handler)
 logger.addHandler(console_handler)
+
+# O Pyrogram engole erros de conexao/upload via log.exception; sem este handler
+# eles nunca chegam ao nebula.log.
+pyrogram_logger = logging.getLogger("pyrogram")
+pyrogram_logger.setLevel(logging.WARNING)
+pyrogram_logger.addHandler(log_handler)
 
 # --- MÉTRICAS ---
 class Metrics:
@@ -108,6 +124,70 @@ def is_watcher_candidate(filename):
     if filename.endswith((".partial", ".ftpready")):
         return False
     return re.match(r"^[0-9a-fA-F]{32}_", filename) is None
+
+def resolve_rclone_cache_path(parent, filename, cache_root=None):
+    """Map a Nebula destination back to its mirrored file in the rclone VFS cache.
+
+    Uploads in this deployment are dragged from an rclone-mounted remote whose
+    folder structure is mirrored 1:1 into the Nebula destination path, so the
+    same relative path resolves the cached source file. Returns None when the
+    feature is disabled or the resolved path would escape the cache root.
+    """
+    root = cache_root if cache_root is not None else RCLONE_CACHE_ROOT
+    if not root:
+        return None
+    relative = (display_destination(parent) + display_filename(filename)).lstrip("/")
+    if not relative:
+        return None
+    root = os.path.normpath(os.path.abspath(root))
+    candidate = os.path.normpath(os.path.join(root, relative))
+    if candidate == root or os.path.commonpath([root, candidate]) != root:
+        return None
+    return candidate
+
+def cleanup_rclone_cache_entry(parent, filename, cache_root=None):
+    """Delete the mirrored rclone cache file for a completed upload, if any."""
+    candidate = resolve_rclone_cache_path(parent, filename, cache_root)
+    if not candidate or not os.path.isfile(candidate):
+        return False
+    try:
+        os.remove(candidate)
+    except OSError as exc:
+        logger.warning(f"⚠️ Falha ao remover cache rclone {candidate}: {exc}")
+        return False
+    logger.info(f"🧹 Cache rclone liberado: {candidate}")
+
+    root = os.path.normpath(os.path.abspath(cache_root if cache_root is not None else RCLONE_CACHE_ROOT))
+    directory = os.path.dirname(candidate)
+    while os.path.normcase(directory) != os.path.normcase(root):
+        try:
+            os.rmdir(directory)
+        except OSError:
+            break
+        directory = os.path.dirname(directory)
+    return True
+
+async def reconcile_rclone_cache(mongo):
+    """One-time sweep that clears rclone cache leftovers from prior uploads.
+
+    Runs once per database (tracked via a marker file next to the SQLite
+    file); afterwards, cleanup happens incrementally as each upload finishes.
+    """
+    if not RCLONE_CACHE_ROOT:
+        return
+    marker = database_path().parent / ".rclone_cache_reconciled"
+    if marker.exists():
+        return
+
+    logger.info("🧹 Verificando cache rclone de uploads concluídos anteriormente...")
+    cleaned = 0
+    async for document in mongo.files.find({"status": {"$in": ["completed"]}}):
+        if cleanup_rclone_cache_entry(document.get("parent"), document.get("name")):
+            cleaned += 1
+
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(str(int(time.time())), encoding="utf-8")
+    logger.info(f"🧹 Cache rclone: {cleaned} arquivo(s) removido(s) na verificação inicial.")
 
 async def disk_space_monitor(staging_dir="staging"):
     """Pause FTP writes while free space is below the configured reserve."""
@@ -402,11 +482,15 @@ async def garbage_collector():
             if os.path.exists(staging_dir):
                 for root, dirs, files in os.walk(staging_dir):
                     for f in files:
-                        if not is_watcher_candidate(f): continue
                         fp = os.path.join(root, f)
 
                         # --- PROTEÇÃO CRÍTICA ---
-                        # Se o arquivo estiver sendo enviado, PULA.
+                        # Se o arquivo estiver sendo recebido (PUT) ou enviado
+                        # ao Telegram agora, PULA. Note que arquivos internos
+                        # do FTP (prefixo hex) NAO sao mais excluidos aqui: um
+                        # recebimento abortado antes de terminar nunca chega a
+                        # ser registrado no banco, entao essa varredura por
+                        # idade e a UNICA forma de recuperar o espaco.
                         if os.path.normcase(os.path.abspath(fp)) in protected_paths:
                             continue
                         # ------------------------
@@ -505,6 +589,41 @@ async def folder_watcher(mongo):
             logger.error(f"❌ Erro Watcher: {e}")
 
         await asyncio.sleep(5)
+
+async def telegram_call(coro, timeout):
+    """Await a Telegram call but abandon it after `timeout` seconds.
+
+    wait_for() would also wait for the cancelled call to finish cleaning up,
+    which is exactly what never returns when the Pyrogram session is stuck.
+    """
+    task = asyncio.ensure_future(coro)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+    except asyncio.CancelledError:
+        task.cancel()
+        raise
+    if not done:
+        task.cancel()
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        raise asyncio.TimeoutError(f"sem resposta do Telegram em {timeout}s")
+    return task.result()
+
+_reconnect_lock = asyncio.Lock()
+_reconnect_generation = 0
+
+async def reconnect_telegram(bot, seen_generation, worker_id):
+    """Restart the Pyrogram client once, even if several workers time out together."""
+    global _reconnect_generation
+    async with _reconnect_lock:
+        if _reconnect_generation != seen_generation:
+            return
+        logger.warning(f"🔌 [W{worker_id}] Reiniciando a conexão com o Telegram")
+        try:
+            await telegram_call(bot.restart(), 120)
+            logger.info("🔌 Conexão com o Telegram reiniciada")
+        except Exception as exc:
+            logger.error(f"❌ Falha ao reiniciar a conexão com o Telegram: {exc!r}")
+        _reconnect_generation += 1
 
 async def upload_worker(bot, target_chat_id, mongo, worker_id):
     logger.info(f"👷 Worker #{worker_id} Pronto")
@@ -615,16 +734,23 @@ async def upload_worker(bot, target_chat_id, mongo, worker_id):
                         sent_msg = None
 
                         for attempt in range(1, MAX_RETRIES + 1):
+                            generation = _reconnect_generation
                             try:
                                 mem_file.seek(0)
-                                sent_msg = await bot.send_document(
-                                    chat_id=target_chat_id,
-                                    document=mem_file,
-                                    file_name=chunk_name,
-                                    force_document=True,
-                                    caption=telegram_caption
+                                sent_msg = await telegram_call(
+                                    bot.send_document(
+                                        chat_id=target_chat_id,
+                                        document=mem_file,
+                                        file_name=chunk_name,
+                                        force_document=True,
+                                        caption=telegram_caption
+                                    ),
+                                    UPLOAD_TIMEOUT,
                                 )
                                 break
+                            except asyncio.TimeoutError as e:
+                                logger.error(f"⏱️ [W{worker_id}] Upload travado ({attempt}): {e}")
+                                await reconnect_telegram(bot, generation, worker_id)
                             except FloodWait as e:
                                 w = e.value + 2; logger.warning(f"⏳ [W{worker_id}] FloodWait: {w}s")
                                 await asyncio.sleep(w)
@@ -714,10 +840,13 @@ async def upload_worker(bot, target_chat_id, mongo, worker_id):
                         f"Duração: {duration_minutes:.1f} minutos"
                     )
                     try:
-                        await bot.edit_message_caption(
-                            chat_id=target_chat_id,
-                            message_id=completion_message_id,
-                            caption=completed_caption,
+                        await telegram_call(
+                            bot.edit_message_caption(
+                                chat_id=target_chat_id,
+                                message_id=completion_message_id,
+                                caption=completed_caption,
+                            ),
+                            120,
                         )
                     except Exception as exc:
                         logger.warning(
@@ -728,10 +857,13 @@ async def upload_worker(bot, target_chat_id, mongo, worker_id):
                     try:
                         # Telegram renders an emoji-only message in the large
                         # style, providing a clear visual completion marker.
-                        await bot.send_message(
-                            chat_id=target_chat_id,
-                            text="✅",
-                            reply_to_message_id=completion_message_id,
+                        await telegram_call(
+                            bot.send_message(
+                                chat_id=target_chat_id,
+                                text="✅",
+                                reply_to_message_id=completion_message_id,
+                            ),
+                            120,
                         )
                     except Exception as exc:
                         logger.warning(
@@ -744,6 +876,7 @@ async def upload_worker(bot, target_chat_id, mongo, worker_id):
                 # Agora sim o GC ou nós mesmos podemos remover
                 try: os.remove(local_path)
                 except: pass
+                cleanup_rclone_cache_entry(parent, filename)
 
         except Exception as e: logger.error(f"❌ [W{worker_id}] Crítico: {e}")
         finally:
@@ -796,6 +929,7 @@ async def main():
     enable_utf8_ftp_commands(server)
     await register_bot_commands(bot, mongo)
     await restore_pending_uploads(mongo)
+    await reconcile_rclone_cache(mongo)
 
     asyncio.create_task(garbage_collector())
     asyncio.create_task(stats_reporter())

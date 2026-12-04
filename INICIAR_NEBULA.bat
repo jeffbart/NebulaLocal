@@ -23,7 +23,7 @@ if not exist "python\python.exe" (
 if errorlevel 1 goto :erro
 
 echo.
-echo Iniciando Nebula Local em ftp://127.0.0.1:2121
+echo Iniciando Nebula Local (porta definida em PORT no .env)
 echo Pressione Ctrl+C para encerrar.
 echo.
 "python\python.exe" run_nebula.py

@@ -8,6 +8,11 @@ UPLOAD_QUEUE = Queue()
 DISK_SPACE_AVAILABLE = Event()
 DISK_SPACE_AVAILABLE.set()
 
+# Caminhos staging\<uuid>_<nome> de recebimentos FTP (PUT) em andamento. O
+# Garbage Collector consulta isto para nunca apagar um arquivo que ainda
+# esta sendo escrito, por mais lento/antigo que o recebimento seja.
+ACTIVE_RECEIVES = set()
+
 __all__ = (
     "StreamIO",
     "wrap_with_container",
@@ -15,6 +20,7 @@ __all__ = (
     "setlocale",
     "UPLOAD_QUEUE", # Exportar a fila
     "DISK_SPACE_AVAILABLE",
+    "ACTIVE_RECEIVES",
 )
 
 class AsyncStreamIterator:

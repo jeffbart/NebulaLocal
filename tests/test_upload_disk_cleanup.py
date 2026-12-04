@@ -2,6 +2,7 @@ import asyncio
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -207,6 +208,94 @@ class UploadDiskCleanupTests(unittest.IsolatedAsyncioTestCase):
                 [part["part_id"] for part in document["parts"]],
                 [0, 1, 2],
             )
+
+    def test_resolve_rclone_cache_path_mirrors_destination_under_root(self):
+        with tempfile.TemporaryDirectory() as cache_root:
+            path = main.resolve_rclone_cache_path(
+                "/jeffbart/Filmes", "filme.mkv", cache_root=cache_root
+            )
+            self.assertEqual(path, os.path.join(cache_root, "Filmes", "filme.mkv"))
+
+    def test_resolve_rclone_cache_path_disabled_without_root(self):
+        self.assertIsNone(
+            main.resolve_rclone_cache_path("/jeffbart", "filme.mkv", cache_root="")
+        )
+
+    def test_resolve_rclone_cache_path_blocks_escape_from_root(self):
+        with tempfile.TemporaryDirectory() as cache_root:
+            path = main.resolve_rclone_cache_path(
+                "/jeffbart/..", "filme.mkv", cache_root=cache_root
+            )
+            self.assertIsNone(path)
+
+    def test_cleanup_rclone_cache_entry_removes_mirrored_file_and_empty_dirs(self):
+        with tempfile.TemporaryDirectory() as cache_root:
+            nested = os.path.join(cache_root, "Filmes", "2020")
+            os.makedirs(nested)
+            mirrored = os.path.join(nested, "filme.mkv")
+            with open(mirrored, "wb") as stream:
+                stream.write(b"conteudo")
+
+            removed = main.cleanup_rclone_cache_entry(
+                "/jeffbart/Filmes/2020", "filme.mkv", cache_root=cache_root
+            )
+
+            self.assertTrue(removed)
+            self.assertFalse(os.path.exists(mirrored))
+            self.assertFalse(os.path.exists(nested))
+            self.assertTrue(os.path.exists(cache_root))
+
+    def test_cleanup_rclone_cache_entry_noop_when_file_missing(self):
+        with tempfile.TemporaryDirectory() as cache_root:
+            removed = main.cleanup_rclone_cache_entry(
+                "/jeffbart/Filmes", "ausente.mkv", cache_root=cache_root
+            )
+            self.assertFalse(removed)
+
+    async def test_reconcile_rclone_cache_runs_once_via_marker_file(self):
+        class Cursor:
+            def __init__(self, documents):
+                self.documents = iter(documents)
+            def __aiter__(self):
+                return self
+            async def __anext__(self):
+                try:
+                    return next(self.documents)
+                except StopIteration:
+                    raise StopAsyncIteration
+
+        class Files:
+            def __init__(self, documents):
+                self.documents = documents
+            def find(self, query):
+                return Cursor(list(self.documents))
+
+        with tempfile.TemporaryDirectory() as directory:
+            cache_root = os.path.join(directory, "cache")
+            os.makedirs(os.path.join(cache_root, "Filmes"))
+            mirrored = os.path.join(cache_root, "Filmes", "filme.mkv")
+            with open(mirrored, "wb") as stream:
+                stream.write(b"conteudo")
+
+            files = Files([{"name": "filme.mkv", "parent": "/jeffbart/Filmes"}])
+            db_path = Path(directory) / "db" / "nebula.db"
+
+            with (
+                patch.object(main, "RCLONE_CACHE_ROOT", cache_root),
+                patch.object(main, "database_path", lambda: db_path),
+            ):
+                await main.reconcile_rclone_cache(SimpleNamespace(files=files))
+                marker = db_path.parent / ".rclone_cache_reconciled"
+                self.assertTrue(marker.exists())
+                self.assertFalse(os.path.exists(mirrored))
+
+                # Recria o arquivo espelhado; a segunda execucao nao deve
+                # tocar nele de novo, pois o marcador ja existe.
+                os.makedirs(os.path.dirname(mirrored), exist_ok=True)
+                with open(mirrored, "wb") as stream:
+                    stream.write(b"conteudo")
+                await main.reconcile_rclone_cache(SimpleNamespace(files=files))
+                self.assertTrue(os.path.exists(mirrored))
 
 
 if __name__ == "__main__":
