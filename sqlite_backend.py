@@ -273,6 +273,49 @@ class SQLiteFilesCollection:
     async def create_index(self, *args, **kwargs):
         return None
 
+    async def folder_report(self, parent: str) -> list[dict[str, Any]]:
+        """List the immediate children of `parent`, sizing each directory by
+        the recursive total of its completed files (used by /detail)."""
+        with self.lock:
+            children = self.connection.execute(
+                "SELECT * FROM nodes WHERE parent = ? ORDER BY type, name COLLATE NOCASE",
+                (parent,),
+            ).fetchall()
+            entries = []
+            for row in children:
+                name = row["name"]
+                if row["type"] == "dir":
+                    child_path = f"{parent}/{name}" if parent != "/" else f"/{name}"
+                    aggregate = self.connection.execute(
+                        """
+                        SELECT
+                            COALESCE(SUM(size), 0) AS total_size,
+                            COUNT(*) AS file_count
+                        FROM nodes
+                        WHERE type = 'file' AND status = 'completed'
+                          AND (parent = ? OR parent LIKE ? ESCAPE '\\')
+                        """,
+                        (
+                            child_path,
+                            child_path.replace("\\", "\\\\").replace("_", "\\_").replace("%", "\\%")
+                            + "/%",
+                        ),
+                    ).fetchone()
+                    entries.append({
+                        "name": name,
+                        "type": "dir",
+                        "size": aggregate["total_size"],
+                        "file_count": aggregate["file_count"],
+                    })
+                else:
+                    entries.append({
+                        "name": name,
+                        "type": "file",
+                        "size": row["size"] if row["status"] == "completed" else 0,
+                        "status": row["status"],
+                    })
+            return entries
+
     async def stats(self) -> dict[str, int]:
         """Aggregate counts for the /resume report: queue size, folder/file
         totals and bytes already archived on Telegram."""

@@ -294,6 +294,38 @@ def format_queue_report(queued, processing, waiting, failed):
         lines.extend(("", "— Nenhum upload na fila"))
     return "\n".join(lines)
 
+async def resolve_target_root(mongo):
+    """Return the internal root path of the single FTP user ("/<login>")."""
+    user = await mongo.users.find_one({})
+    return f"/{user['login']}" if user else "/"
+
+def format_detail_report(title, entries):
+    lines = [f"📂 {title}"]
+    if not entries:
+        lines.extend(("", "— Pasta vazia"))
+        return "\n".join(lines)
+
+    folders = [entry for entry in entries if entry["type"] == "dir"]
+    files = [entry for entry in entries if entry["type"] == "file"]
+
+    if folders:
+        lines.extend(("", f"📁 Pastas ({len(folders)})"))
+        for entry in sorted(folders, key=lambda e: e["size"], reverse=True):
+            lines.append(
+                f"- {entry['name']}/ — {format_file_size(entry['size'])} "
+                f"({entry['file_count']} arquivo(s))"
+            )
+
+    if files:
+        lines.extend(("", f"📄 Arquivos ({len(files)})"))
+        for entry in sorted(files, key=lambda e: e["size"], reverse=True):
+            suffix = "" if entry.get("status") == "completed" else f" [{entry.get('status')}]"
+            lines.append(
+                f"- {display_filename(entry['name'])} — {format_file_size(entry['size'])}{suffix}"
+            )
+
+    return "\n".join(lines)
+
 async def register_bot_commands(bot, mongo):
     async def queue_command(_, message):
         try:
@@ -420,11 +452,32 @@ async def register_bot_commands(bot, mongo):
         )
         await message.reply_text(text)
 
+    async def detail_command(_, message):
+        command = (message.text or "").strip().split(maxsplit=1)
+        sub_path = command[1].strip().strip("/") if len(command) > 1 else ""
+
+        current_path = await resolve_target_root(mongo)
+        parts = [part for part in sub_path.split("/") if part]
+        for part in parts:
+            node = await mongo.files.find_one({"name": part, "parent": current_path})
+            if not node or node.get("type") != "dir":
+                await message.reply_text(f"Pasta não encontrada: {sub_path}")
+                return
+            current_path = f"{current_path}/{part}"
+
+        entries = await mongo.files.folder_report(current_path)
+        report = format_detail_report(sub_path or "/", entries)
+        for start in range(0, len(report), 4000):
+            await message.reply_text(report[start:start + 4000])
+
     async def help_command(_, message):
         await message.reply_text(
             "/queue — Mostra uploads em processamento, aguardando e com falha.\n\n"
             "/fetch — Envia um relatório completo dos uploads com falha.\n\n"
             "/resume — Mostra um resumo: arquivos na fila, pastas e arquivos no Telegram e espaço ocupado.\n\n"
+            "/detail — Mostra o tamanho de cada pasta a partir da raiz.\n"
+            "/detail <pasta> — Mostra o tamanho das pastas e arquivos dentro de <pasta>.\n"
+            "/detail <pasta>/<subpasta> — Mostra os detalhes dentro da subpasta.\n\n"
             "/clearfailed — Mostra o aviso de limpeza.\n"
             "/clearfailed confirmar — Remove todos os uploads com falha.\n\n"
             "/clean — Mostra o aviso de limpeza.\n"
@@ -436,6 +489,7 @@ async def register_bot_commands(bot, mongo):
     bot.add_handler(MessageHandler(queue_command, filters.command("queue")))
     bot.add_handler(MessageHandler(fetch_command, filters.command("fetch")))
     bot.add_handler(MessageHandler(resume_command, filters.command("resume")))
+    bot.add_handler(MessageHandler(detail_command, filters.command("detail")))
     bot.add_handler(MessageHandler(clearfailed_command, filters.command("clearfailed")))
     bot.add_handler(MessageHandler(clean_command, filters.command("clean")))
     bot.add_handler(MessageHandler(help_command, filters.command("help")))
