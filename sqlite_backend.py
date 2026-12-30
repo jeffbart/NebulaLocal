@@ -72,8 +72,10 @@ class SQLiteUsersCollection:
         with self.lock:
             if query.get("login"):
                 return self._document(str(query["login"]))
+            # O MonoBot assume um unico usuario ativo; se mais de um existir,
+            # o mais antigo prevalece em vez de uma escolha alfabetica arbitraria.
             row = self.connection.execute(
-                "SELECT login FROM users ORDER BY login LIMIT 1"
+                "SELECT login FROM users ORDER BY created_at, login LIMIT 1"
             ).fetchone()
             return self._document(row["login"]) if row else None
 
