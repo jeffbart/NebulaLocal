@@ -458,7 +458,7 @@ async def register_bot_commands(bot, mongo):
             if not node or node.get("type") != "dir":
                 await message.reply_text(f"Pasta não encontrada: {sub_path}")
                 return
-            current_path = f"{current_path}/{part}"
+            current_path = f"{current_path}/{part}" if current_path != "/" else f"/{part}"
 
         entries = await mongo.files.folder_report(current_path)
         report = format_detail_report(sub_path or "/", entries)
