@@ -294,11 +294,6 @@ def format_queue_report(queued, processing, waiting, failed):
         lines.extend(("", "— Nenhum upload na fila"))
     return "\n".join(lines)
 
-async def resolve_target_root(mongo):
-    """Return the internal root path of the single FTP user ("/<login>")."""
-    user = await mongo.users.find_one({})
-    return f"/{user['login']}" if user else "/"
-
 def format_detail_report(title, entries):
     lines = [f"📂 {title}"]
     if not entries:
@@ -456,7 +451,7 @@ async def register_bot_commands(bot, mongo):
         command = (message.text or "").strip().split(maxsplit=1)
         sub_path = command[1].strip().strip("/") if len(command) > 1 else ""
 
-        current_path = await resolve_target_root(mongo)
+        current_path = "/"
         parts = [part for part in sub_path.split("/") if part]
         for part in parts:
             node = await mongo.files.find_one({"name": part, "parent": current_path})
